@@ -117,7 +117,8 @@ export function createCloud(db: D1Like, options: CloudOptions | (() => number) =
     now = Date.now, enrolCode, ai = null, aiDailyCalls, mcpEnabled, googleClientId, profileKey, googleKeys = liveGoogleKeys, ...order
   } = typeof options === 'function' ? { now: options } as CloudOptions : options;
   // The keys come from the secret once (WebCrypto is asynchronous), then serve every request.
-  const accountsReady = sealKeys(profileKey).then((keys) => createAccounts({ db, now, orderShop: order.orderShop, googleClientId, keys, googleKeys }));
+  const keysReady = sealKeys(profileKey);
+  const accountsReady = keysReady.then((keys) => createAccounts({ db, now, orderShop: order.orderShop, googleClientId, keys, googleKeys }));
   const authenticate = async (req: Request, allowed: Kind[]): Promise<CloudDevice> => {
     const h = req.headers.get('authorization');
     const token = h?.startsWith('Bearer ') ? h.slice(7) : null;
@@ -149,7 +150,7 @@ export function createCloud(db: D1Like, options: CloudOptions | (() => number) =
 
   const routes = async (req: Request, url: URL): Promise<Response> => {
     if (url.pathname === '/api/v1/health' && req.method === 'GET') return json(200, { ok: true, serverTime: now() });
-    const mcp = await mcpRoutes(req, url, { db, now, enabled: mcpEnabled, authenticate });
+    const mcp = await mcpRoutes(req, url, { db, now, enabled: mcpEnabled, authenticate, keys: () => keysReady });
     if (mcp) return mcp;
     const accounts = await accountsReady;
     const account = await accounts.routes(req, url);

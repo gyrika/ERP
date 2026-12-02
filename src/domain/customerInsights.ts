@@ -23,7 +23,7 @@ export const QUIET_MIN_DAYS = 14;
 /** One quiet regular is a person; two or more is a pattern worth the owner's time. */
 export const QUIET_SHOW = 2;
 
-export interface QuietRegular { visits: number; spent: number; usualDays: number; awayDays: number }
+export interface QuietRegular { customerId: string; visits: number; spent: number; usualDays: number; awayDays: number }
 
 /**
  * A regular's rhythm: how far apart their visits usually are (the mean gap, first to last visit),
@@ -57,10 +57,11 @@ export function isGoneQuiet(visits: readonly Pick<Visit, 'at'>[], now: number): 
 
 export function quietRegulars(events: readonly SyncEvent[], now: number): QuietRegular[] {
   const out: QuietRegular[] = [];
-  for (const list of visitsFromEvents(events).values()) {
+  for (const [customerId, list] of visitsFromEvents(events)) {
     if (!isGoneQuiet(list, now)) continue;
     const r = rhythmOf(list)!;
     out.push({
+      customerId,
       visits: list.length,
       spent: list.reduce((s, v) => s + v.total, 0),
       usualDays: r.usualDays,

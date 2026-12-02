@@ -133,7 +133,11 @@ const startCloud = () => {
     setCursor: (seq) => { if (seq !== settings.get().managerInboxSeq) settings.set({ managerInboxSeq: seq }); },
   }) : null;
   // What the owner's ChatGPT reads beyond sales, only while it is connected (SCRUM-198).
-  ownerDigest = link && shop ? startOwnerDigest({ url: link.url, token: link.token, tenantId: shop, store }) : null;
+  ownerDigest = link && shop ? startOwnerDigest({
+    url: link.url, token: link.token, tenantId: shop, store,
+    // The owner's ChatGPT gets the whole customer list too (owner, 2026-12-02), while the CRM is on.
+    crm: async () => (await crm.isOn(shop)) ? crm.digestInput(shop) : null,
+  }) : null;
 };
 
 // The developer's Shops screen: only where server/.env has the admin password (the developer's laptop).

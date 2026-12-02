@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { managesRole, type Actor } from '../../src/domain/auth.ts';
 import { checkMessage, checkReceiptOffer, isAudience, type CampaignEvent } from '../../src/domain/campaigns.ts';
 import { cleanName, planImport, type ImportPlan, type KnownCustomer } from '../../src/domain/customerImport.ts';
+import type { CrmInput } from '../../src/domain/customerDigest.ts';
 import { isCustomerId, searchCustomers, type Customer } from '../../src/domain/customers.ts';
 import { modulesFromEvents } from '../../src/domain/modules.ts';
 import { toLkMobile } from '../../src/domain/phone.ts';
@@ -110,6 +111,17 @@ export function crmApi({ events, customers, vapid, ingest, fetch, now = Date.now
     isOn,
     history,
     push,
+
+    /**
+     * The whole list for the owner's ChatGPT (server/ownerDigest.ts, owner 2026-12-02): asked by the
+     * shop server itself, never over HTTP, so no device or session is checked here.
+     */
+    async digestInput(tenantId: string): Promise<CrmInput> {
+      const [list, subs, results] = await Promise.all([
+        customers.list(tenantId), customers.subs(tenantId), push ? push.results(tenantId) : Promise.resolve({}),
+      ]);
+      return { customers: list, withApp: [...new Set(subs.map((s) => s.customerId))], results };
+    },
 
     /** How many customers the shop has. */
     async count(device: Device, staffId: unknown) {

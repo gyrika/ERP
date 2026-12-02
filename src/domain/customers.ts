@@ -128,6 +128,28 @@ export const purchaseHistory = (events: readonly SyncEvent[], customerId: string
     .map(({ paid, order }) => saleFrom(paid, order))
     .reverse();
 
+/**
+ * What each customer bought most, by dish and size, from payments that still stand (the owner's
+ * ChatGPT, customerDigest.ts). One pass over the history for everyone, not one per customer.
+ */
+export const favouritesFromEvents = (events: readonly SyncEvent[], top = 3): Map<string, { item: string; qty: number }[]> => {
+  const counts = new Map<string, Map<string, number>>();
+  for (const { paid, order } of standingSales(events)) {
+    if (!isCustomerId(paid.customerId)) continue;
+    const mine = counts.get(paid.customerId) ?? new Map<string, number>();
+    for (const i of saleFrom(paid, order).items) {
+      const item = i.size ? `${i.itemName} (${i.size})` : i.itemName;
+      mine.set(item, (mine.get(item) ?? 0) + i.qty);
+    }
+    counts.set(paid.customerId, mine);
+  }
+  const out = new Map<string, { item: string; qty: number }[]>();
+  for (const [id, mine] of counts) {
+    out.set(id, [...mine].map(([item, qty]) => ({ item, qty })).sort((a, b) => b.qty - a.qty || a.item.localeCompare(b.item)).slice(0, top));
+  }
+  return out;
+};
+
 // ----- segments -----
 
 /**

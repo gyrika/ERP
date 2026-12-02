@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { constants, setPriority } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import type { CrmInput } from '../src/domain/customerDigest.ts';
 import { PULL_LIMIT, type SyncEvent } from '../src/domain/sync.ts';
 import type { FromDigestWorker, ToDigestWorker } from './digestWorker.ts';
 import type { EventStore } from './store.ts';
@@ -14,8 +15,8 @@ import type { EventStore } from './store.ts';
  */
 export interface DigestBuilder {
   add(events: SyncEvent[]): Promise<void>;
-  /** The digest as JSON. */
-  build(now: number): Promise<string>;
+  /** The digest as JSON; with the customer list when the CRM gave one. */
+  build(now: number, crm?: CrmInput | null): Promise<string>;
   stop(): void;
 }
 
@@ -28,6 +29,8 @@ export interface OwnerDigestOptions {
   fetch?: typeof fetch;
   every?: number;
   builder?: () => DigestBuilder;
+  /** The shop's customer list for the owner's ChatGPT, or null while the CRM module is off. */
+  crm?: () => Promise<CrmInput | null>;
 }
 
 const MIN_GAP_MS = 10 * 60_000;
@@ -57,8 +60,8 @@ export const forkBuilder = (script = WORKER, timeoutMs = WORKER_TIMEOUT_MS): Dig
 
   return {
     add: async (events) => { await ask({ type: 'add', events }); },
-    build: async (now) => {
-      const a = await ask({ type: 'build', now });
+    build: async (now, crm) => {
+      const a = await ask({ type: 'build', now, crm: crm ?? null });
       if (a.type !== 'digest') throw new Error(`owner digest: ${a.type === 'failed' ? a.message : 'no digest'}`);
       return a.body;
     },
@@ -108,7 +111,7 @@ export function startOwnerDigest(o: OwnerDigestOptions) {
       const t = now();
       const age = sentAt === null ? Infinity : t - sentAt;
       if (age < MIN_GAP_MS || (!waiting && age < REFRESH_MS)) return false;
-      const body = await builder.build(t);
+      const body = await builder.build(t, o.crm ? await o.crm() : null);
       const sent = await http(`${o.url}/api/v1/mcp/digest`, {
         method: 'PUT', headers, body: JSON.stringify({ digest: JSON.parse(body) }), signal: AbortSignal.timeout(20_000),
       });
