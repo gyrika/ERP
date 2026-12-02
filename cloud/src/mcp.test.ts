@@ -16,14 +16,14 @@ const CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const VERIFIER = 'a-long-random-verifier-string-that-chatgpt-keeps-to-itself';
 const NOON = Date.UTC(2026, 10, 2, 6, 30); // 12:00 on 2 November in Sri Lanka
 
-async function setup(enabled = true) {
+async function setup(enabled = true, profileKey?: string) {
   const { d1, db } = fakeD1();
   for (const [tenant, kind, key] of [[SHOP, 'owner', OWNER_KEY], [SHOP, 'manager', MANAGER_KEY], ['shop-b', 'owner', OTHER_KEY]]) {
     db.prepare('INSERT OR IGNORE INTO shops (id, name, created_at) VALUES (?, ?, 0)').run(tenant, tenant);
     db.prepare('INSERT INTO devices (id, tenant_id, kind, token_hash, created_at) VALUES (?, ?, ?, ?, 0)').run(`dev-${key}`, tenant, kind, await sha256Hex(key));
   }
   const clock = { t: NOON };
-  const handle = createCloud(d1, { now: () => clock.t, mcpEnabled: enabled });
+  const handle = createCloud(d1, { now: () => clock.t, mcpEnabled: enabled, profileKey });
   const challenge = await s256(VERIFIER);
   const form = (path: string, fields: Record<string, string>) => handle(new Request(`${ORIGIN}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(fields),
@@ -161,7 +161,7 @@ test('MCP: starts, pings, lists its tools; only the draft tool writes', async ()
   assert.equal(newer.result.protocolVersion, '2025-11-25', 'our own version when it asks for an unknown one');
   assert.equal((await (await rpc(access_token, 'ping')).json()).result.resultType, 'complete');
   const { tools } = (await (await rpc(access_token, 'tools/list')).json()).result;
-  assert.deepEqual(tools.map((t: { name: string }) => t.name), ['get_today_sales', 'get_sales', 'get_attention', 'get_stock', 'get_menu_profit', 'get_supplier_orders', 'draft_supplier_order']);
+  assert.deepEqual(tools.map((t: { name: string }) => t.name), ['get_today_sales', 'get_sales', 'get_attention', 'get_stock', 'get_menu_profit', 'get_customers', 'get_supplier_orders', 'draft_supplier_order']);
   for (const tool of tools) {
     assert.equal(tool.annotations.readOnlyHint, tool.name !== 'draft_supplier_order', tool.name);
     assert.equal(tool.annotations.destructiveHint, false, tool.name);
@@ -196,7 +196,7 @@ test('before sign-in ChatGPT can look and list, as it does: no shop data, and th
   assert.equal(listed.resultType, 'complete');
   assert.equal(listed.cacheScope, 'public');
   assert.ok(listed.ttlMs > 0);
-  assert.deepEqual(listed.tools.map((x: { name: string }) => x.name), ['get_today_sales', 'get_sales', 'get_attention', 'get_stock', 'get_menu_profit', 'get_supplier_orders', 'draft_supplier_order']);
+  assert.deepEqual(listed.tools.map((x: { name: string }) => x.name), ['get_today_sales', 'get_sales', 'get_attention', 'get_stock', 'get_menu_profit', 'get_customers', 'get_supplier_orders', 'draft_supplier_order']);
 
   const raw = await (await post(modern(2, 'tools/call', { name: 'get_today_sales', arguments: {} }), modernHeaders('tools/call', 'get_today_sales'))).text();
   const { result: asked } = JSON.parse(raw);
@@ -546,8 +546,8 @@ const DIGEST = {
   ],
 };
 
-async function withDigest() {
-  const s = await setup();
+async function withDigest(profileKey?: string) {
+  const s = await setup(true, profileKey);
   for (const [tenant, key] of [[SHOP, SHOP_KEY], ['shop-b', OTHER_SHOP_KEY]]) {
     s.db.prepare('INSERT INTO devices (id, tenant_id, kind, token_hash, created_at) VALUES (?, ?, ?, ?, 0)').run(`srv-${key}`, tenant, 'shop_server', await sha256Hex(key));
   }
@@ -692,4 +692,102 @@ test('a draft warns when an item is already on an open order', async () => {
   await s.upload(SHOP_KEY, { digest: DIGEST });
   const r = (await s.call(access_token, 'draft_supplier_order', { supplier_id: 'sup-b', lines: [{ item_id: 'cheese', packs: 1 }] })).structuredContent;
   assert.deepEqual(r.already_on_an_open_order, ['Cheese']);
+});
+
+// ----- The customer list (owner, 2026-12-02: "put full CRM data there too") -----
+
+const PROFILE_KEY = Buffer.alloc(32, 7).toString('base64');
+const DAY = 86_400_000;
+const person = (name: string | null, phone: string, segment: string, orders: number, spentCents: number, lastAgoDays: number | null, extra: Record<string, unknown> = {}) => ({
+  name, phone, segment, orders, spentCents,
+  firstVisitAt: lastAgoDays === null ? null : NOON - 200 * DAY,
+  lastVisitAt: lastAgoDays === null ? null : NOON - lastAgoDays * DAY,
+  favourites: orders ? [{ item: 'Devilled Chicken (L)', qty: orders }] : [],
+  hasApp: false, optedOut: false, source: 'pos', addedAt: NOON - 300 * DAY, ...extra,
+});
+const CUSTOMERS = {
+  rules: { newDays: 30, inactiveDays: 30, vipWindowDays: 90, vipSpent: 1_500_000, vipTopShare: 0.1 },
+  total: 4, newThisMonth: 1, active: 3, inactive: 1, repeatRate: 0.67,
+  bySegment: { new: 1, regular: 1, vip: 1, inactive: 1 }, withApp: 1, optedOut: 1,
+  customers: [
+    person('Kasun Perera', '+94771234567', 'vip', 20, 2_500_000, 2, { hasApp: true }),
+    person('Nimali Silva', '+94719876543', 'regular', 6, 900_000, 9),
+    person('Ruwan Fernando', '+94765550123', 'inactive', 3, 300_000, 45, { optedOut: true }),
+    person(null, '+94701112223', 'new', 1, 120_000, 1),
+  ],
+  leftOut: 0,
+  quietRegulars: [{ name: 'Nimali Silva', phone: '+94719876543', visits: 6, spentCents: 900_000, usualDays: 4, awayDays: 9 }],
+  campaigns: [{ sentAt: NOON - 3 * DAY, audience: 'vip', kind: 'campaign', title: '20% off', body: 'This weekend only', delivered: 1, result: { reached: 1, cameIn: 1, spent: 250_000, compared: 0, comparedCameIn: 0, final: false } }],
+};
+
+test('customers: kept sealed in the cloud, read whole by the owner\'s ChatGPT', async () => {
+  const s = await withDigest(PROFILE_KEY);
+  const { access_token } = await s.signIn();
+  assert.equal((await s.upload(SHOP_KEY, { digest: { ...DIGEST, customers: CUSTOMERS } })).status, 200);
+  const [row] = s.db.prepare('SELECT body FROM owner_digests').all() as { body: string }[];
+  assert.ok(!row.body.includes('Kasun') && !row.body.includes('771234567'), 'no name or mobile readable in the database');
+
+  const r = await s.call(access_token, 'get_customers');
+  assert.equal(r.isError, false);
+  const c = r.structuredContent;
+  assert.equal(c.summary.customers, 4);
+  assert.equal(c.summary.repeat_rate_percent, 67);
+  assert.deepEqual(c.customers[0], {
+    name: 'Kasun Perera', mobile: '+94771234567', segment: 'vip', orders: 20, spent: 'Rs 25,000.00',
+    first_visit: '2026-04-16', last_visit: '2026-10-31', days_since_last_visit: 2,
+    favourites: [{ item: 'Devilled Chicken (L)', qty: 20 }], has_app: true, opted_out: false, added_from: 'pos', added_on: '2026-01-06',
+  });
+  assert.equal(c.customers[2].opted_out, true);
+  assert.deepEqual(c.quiet_regulars[0], { name: 'Nimali Silva', mobile: '+94719876543', visits: 6, spent: 'Rs 9,000.00', usually_every_days: 4, away_days: 9 });
+  assert.equal(c.campaigns[0].result.came_in_within_7_days, 1);
+  assert.match(c.segment_rules.vip, /Rs 15,000\.00/);
+  // The rest of the digest reads as before.
+  assert.equal((await s.call(access_token, 'get_stock')).structuredContent.items.length, 3);
+});
+
+test('customers: filter by segment, find by name or mobile, sort, limit', async () => {
+  const s = await withDigest(PROFILE_KEY);
+  const { access_token } = await s.signIn();
+  await s.upload(SHOP_KEY, { digest: { ...DIGEST, customers: CUSTOMERS } });
+  const names = async (args: Record<string, unknown>) => (await s.call(access_token, 'get_customers', args)).structuredContent.customers.map((x: { name: string | null }) => x.name);
+  assert.deepEqual(await names({ segment: 'inactive' }), ['Ruwan Fernando']);
+  assert.deepEqual(await names({ search: 'nim sil' }), ['Nimali Silva']);
+  assert.deepEqual(await names({ search: '0771234567' }), ['Kasun Perera'], 'a local number finds +94');
+  assert.deepEqual(await names({ search: '0123' }), ['Ruwan Fernando'], 'the end of a number');
+  assert.deepEqual(await names({ sort: 'away' }), ['Ruwan Fernando', 'Nimali Silva', 'Kasun Perera', null]);
+  assert.deepEqual(await names({ sort: 'recent', limit: 2 }), [null, 'Kasun Perera']);
+  const r = await s.call(access_token, 'get_customers', { segment: 'vip', limit: 1 });
+  assert.equal(r.structuredContent.matching, 1);
+  for (const bad of [{ segment: 'gold' }, { sort: 'name' }, { limit: 0 }, { limit: 501 }]) {
+    assert.equal((await s.call(access_token, 'get_customers', bad)).isError, true, JSON.stringify(bad));
+  }
+});
+
+test('customers: without PROFILE_KEY the list is not kept; with the CRM off there is none', async () => {
+  const s = await withDigest();
+  const { access_token } = await s.signIn();
+  await s.upload(SHOP_KEY, { digest: { ...DIGEST, customers: CUSTOMERS } });
+  const [row] = s.db.prepare('SELECT body FROM owner_digests').all() as { body: string }[];
+  assert.ok(!row.body.includes('Kasun') && !row.body.includes('771234567'));
+  const r = await s.call(access_token, 'get_customers');
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /customer list is not here/);
+  assert.equal((await s.call(access_token, 'get_stock')).isError, false, 'the rest still works');
+
+  const off = await withDigest(PROFILE_KEY);
+  const signed = await off.signIn();
+  await off.upload(SHOP_KEY, { digest: { ...DIGEST, customers: null } });
+  assert.equal((await off.call(signed.access_token, 'get_customers')).isError, true);
+});
+
+test("customers: sealed for one shop, never opened as another's", async () => {
+  const s = await withDigest(PROFILE_KEY);
+  const { access_token } = await s.signIn();
+  await s.upload(SHOP_KEY, { digest: { ...DIGEST, customers: CUSTOMERS } });
+  // Someone copies shop A's stored digest into shop B's row: it does not open there.
+  const [row] = s.db.prepare("SELECT computed_at, uploaded_at, body FROM owner_digests WHERE tenant_id = 'shop-a'").all() as { computed_at: number; uploaded_at: number; body: string }[];
+  s.db.prepare("INSERT INTO owner_digests (tenant_id, computed_at, uploaded_at, body) VALUES ('shop-b', ?, ?, ?)").run(row.computed_at, row.uploaded_at, row.body);
+  const other = await s.signIn({ link: `${ORIGIN}/?owner=${OTHER_KEY}#owner` });
+  assert.equal((await s.call(other.access_token, 'get_customers')).isError, true);
+  assert.equal((await s.call(access_token, 'get_customers')).isError, false);
 });

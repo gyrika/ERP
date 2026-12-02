@@ -6,6 +6,7 @@ import { MENU } from './menu.ts';
 import { effectiveMenu, menuStateFromEvents } from './menuEdits.ts';
 import { prepItems, prepStatus } from './prep.ts';
 import { canMake } from './production.ts';
+import { buildCustomerDigest, type CrmInput, type DigestCustomers } from './customerDigest.ts';
 import { onOrder, purchasesFromEvents } from './purchaseOrders.ts';
 import { formatQuantity } from './quantity.ts';
 import { orderLinesFrom } from './salesLedger.ts';
@@ -18,8 +19,9 @@ import type { Cents } from './types.ts';
  * builds this and uploads it, only while ChatGPT is connected: the cloud's free plan cannot fold
  * the whole history on every question, and these rules run on the shop's local time.
  *
- * Everything here goes to OpenAI, so it is built from an allowlist: no staff names, order numbers,
- * free-text notes, customers or phone numbers. A card not listed in CARDS is not sent.
+ * Everything here goes to OpenAI, so it is built from an allowlist: no staff names, order numbers or
+ * free-text notes. A card not listed in CARDS is not sent. The one exception is `customers`: the
+ * owner chose to give his ChatGPT the whole customer list (customerDigest.ts), names and numbers.
  */
 export const OWNER_DIGEST_VERSION = 1;
 const DAY_MS = 24 * 60 * 60_000;
@@ -83,6 +85,8 @@ export interface OwnerDigest {
   dishes: DigestDish[];
   unansweredCosts: number;
   suppliers: DigestSupplier[];
+  /** The customer list (CRM), only while the module is on; null otherwise. */
+  customers: DigestCustomers | null;
 }
 
 /** list: title, detail and the list behind the card. words: title and detail only, because its list names people or orders. */
@@ -212,7 +216,7 @@ const stockItem = (row: InventoryRow, onOrderPacks: number): DigestStockItem => 
   countedAt: row.lastCountedAt,
 });
 
-export const buildOwnerDigest = (events: readonly SyncEvent[], now: number): OwnerDigest => {
+export const buildOwnerDigest = (events: readonly SyncEvent[], now: number, crm: CrmInput | null = null): OwnerDigest => {
   const stock = stockFromEvents(SEED_INVENTORY, events, { now });
   const rows = stock.rows.filter((r) => !r.archived);
   const names = new Map(rows.map((r) => [r.id, r.name]));
@@ -270,5 +274,6 @@ export const buildOwnerDigest = (events: readonly SyncEvent[], now: number): Own
         })),
       };
     }),
+    customers: crm ? buildCustomerDigest(crm, events, now) : null,
   };
 };

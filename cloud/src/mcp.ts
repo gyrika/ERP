@@ -1,9 +1,12 @@
 import { lkDate, lkTime } from '../../src/domain/salesLedger.ts';
+import type { DigestCustomer, DigestCustomers } from '../../src/domain/customerDigest.ts';
+import { SEGMENTS } from '../../src/domain/customers.ts';
 import type { DigestLine, OwnerDigest } from '../../src/domain/ownerDigest.ts';
 import type { SyncEvent } from '../../src/domain/sync.ts';
 import { validatePush } from '../../server/validate.ts';
 import type { CloudDevice, D1Like, Kind } from './cloud.ts';
 import { HttpError, json, randomToken, sha256Hex } from './http.ts';
+import { seal, unseal, type SealKeys } from './seal.ts';
 
 /**
  * The owner's ChatGPT plugin (SCRUM-197): an MCP server that lets ChatGPT read the shop for him.
@@ -16,8 +19,10 @@ import { HttpError, json, randomToken, sha256Hex } from './http.ts';
  * /authorize, where he pastes his owner link. Its tokens stop when his owner device is removed,
  * and open the shop through /mcp only. Off unless MCP_ENABLED is "1".
  *
- * Whatever a tool answers goes to OpenAI, so answers never hold customers, staff, order numbers or
- * anything else that identifies a person. Sales come from the ledger here; the rest comes from the
+ * Whatever a tool answers goes to OpenAI, so answers never hold staff, order numbers or free-text
+ * notes. Customers are the owner's one exception (2026-12-02, "put full CRM data there too"):
+ * get_customers gives his ChatGPT names, mobiles and what each spent, sealed here with PROFILE_KEY
+ * (seal.ts) and dropped, not stored, when the secret is missing. Sales come from the ledger here; the rest comes from the
  * digest the shop server uploads while ChatGPT is connected (src/domain/ownerDigest.ts, SCRUM-198),
  * because this free-plan Worker cannot fold the shop's whole history for each question. The one
  * thing it can write is a supplier's draft order, into the inbox: placing an order stays a person's.
@@ -48,6 +53,8 @@ export interface McpContext {
   now: () => number;
   enabled?: boolean;
   authenticate(req: Request, allowed: Kind[]): Promise<CloudDevice>;
+  /** Seals the customer list in the stored digest (PROFILE_KEY); null: the list is not kept. */
+  keys?: () => Promise<SealKeys | null>;
 }
 
 /** Only ChatGPT's own callback: a code is never sent anywhere else, whoever registers. */
@@ -355,11 +362,23 @@ const MAX_PACKS = 1000;
 
 interface Digest { digest: OwnerDigest; computedAt: number }
 
+/** As stored: the customer list sealed apart from the rest, bound to its shop. */
+type StoredDigest = Omit<OwnerDigest, 'customers'> & { customers?: DigestCustomers | null; customersSealed?: string; customersNotKept?: boolean };
+const customersAad = (tenantId: string) => `owner-digest-customers:${tenantId}`;
+
 const NO_DIGEST = 'The shop PC has not sent this yet. It sends it a few minutes after ChatGPT connects, while the PC is on and online. Sales still work.';
 
-const digestOf = async (db: D1Like, tenantId: string): Promise<Digest | null> => {
+const digestOf = async (db: D1Like, tenantId: string, keys: SealKeys | null): Promise<Digest | null> => {
   const row = await db.prepare('SELECT computed_at, body FROM owner_digests WHERE tenant_id = ?').bind(tenantId).first<{ computed_at: number; body: string }>();
-  return row ? { digest: JSON.parse(row.body) as OwnerDigest, computedAt: row.computed_at } : null;
+  if (!row) return null;
+  const body = JSON.parse(row.body) as StoredDigest;
+  const sealed = body.customersSealed;
+  delete body.customersSealed;
+  delete body.customersNotKept;
+  delete body.customers; // never stored readable; this only guards an old row
+  // A digest stored before customers were sealed, or one sealed with a key since changed, has none.
+  const list = sealed && keys ? await unseal<DigestCustomers>(keys, sealed, customersAad(tenantId)).catch(() => null) : null;
+  return { digest: { ...body, customers: list }, computedAt: row.computed_at };
 };
 
 const asOf = (computedAt: number, t: number) => ({ date: lkDate(computedAt), time: lkTime(computedAt), minutes_ago: Math.max(0, Math.floor((t - computedAt) / 60_000)) });
@@ -414,6 +433,106 @@ const profitAnswer = ({ digest, computedAt }: Digest, t: number) => ({
   }),
   unanswered_cost_questions: digest.unansweredCosts,
 });
+
+const MAX_CUSTOMERS_OUT = 500;
+const SORTS = ['spent', 'recent', 'orders', 'away'] as const;
+type Sort = typeof SORTS[number];
+
+const visitDate = (at: number | null) => (at === null ? null : lkDate(at));
+const customerOut = (c: DigestCustomer, t: number) => ({
+  name: c.name,
+  mobile: c.phone,
+  segment: c.segment,
+  orders: c.orders,
+  spent: rupees(c.spentCents),
+  first_visit: visitDate(c.firstVisitAt),
+  last_visit: visitDate(c.lastVisitAt),
+  days_since_last_visit: c.lastVisitAt === null ? null : Math.floor((t - c.lastVisitAt) / 86_400_000),
+  favourites: c.favourites,
+  has_app: c.hasApp,
+  opted_out: c.optedOut,
+  added_from: c.source,
+  added_on: lkDate(c.addedAt),
+});
+
+const NO_CUSTOMERS = 'The customer list is not here. Either Customers (CRM) is off for this shop, or the shop PC has not sent it since ChatGPT connected (it sends it within half an hour while the PC is on), or the cloud has no PROFILE_KEY to keep it safely. Sales and the rest still work.';
+
+/** Who matches: every word typed starts a word of the name, or the digits are in the mobile. */
+const matches = (c: DigestCustomer, q: string): boolean => {
+  const digits = q.replace(/\D/g, '');
+  if (digits.length >= 3 && q.replace(/[\s+()-]/g, '').length === digits.length) {
+    // A whole local number (07XXXXXXXX) is the +94 one; anything shorter is part of the number as written.
+    const wanted = digits.length === 10 && digits.startsWith('0') ? `94${digits.slice(1)}` : digits;
+    return c.phone.replace(/\D/g, '').includes(wanted);
+  }
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const parts = (c.name ?? '').toLowerCase().split(/\s+/);
+  return words.length > 0 && words.every((w) => parts.some((p) => p.startsWith(w)));
+};
+
+const customersAnswer = ({ digest, computedAt }: Digest, t: number, args: Record<string, unknown> | undefined) => {
+  const crm = digest.customers;
+  if (!crm) return NO_CUSTOMERS;
+  const segment = args?.segment;
+  if (segment !== undefined && !SEGMENTS.includes(segment as never)) return `segment must be one of ${SEGMENTS.join(', ')}.`;
+  const sort = (args?.sort ?? 'spent') as Sort;
+  if (!SORTS.includes(sort)) return `sort must be one of ${SORTS.join(', ')}.`;
+  const limit = args?.limit ?? 100;
+  if (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > MAX_CUSTOMERS_OUT) return `limit must be 1 to ${MAX_CUSTOMERS_OUT}.`;
+  const search = typeof args?.search === 'string' ? args.search.trim() : '';
+
+  const found = crm.customers.filter((c) => (segment === undefined || c.segment === segment) && (!search || matches(c, search)));
+  const last = (c: DigestCustomer) => c.lastVisitAt ?? 0;
+  const order: Record<Sort, (a: DigestCustomer, b: DigestCustomer) => number> = {
+    spent: (a, b) => b.spentCents - a.spentCents,
+    recent: (a, b) => last(b) - last(a),
+    orders: (a, b) => b.orders - a.orders || b.spentCents - a.spentCents,
+    // Longest away first; never bought last.
+    away: (a, b) => (a.lastVisitAt === null ? 1 : 0) - (b.lastVisitAt === null ? 1 : 0) || last(a) - last(b),
+  };
+  const shown = [...found].sort(order[sort]).slice(0, limit as number);
+  return {
+    as_of: asOf(computedAt, t),
+    summary: {
+      customers: crm.total,
+      new_this_month: crm.newThisMonth,
+      active: crm.active,
+      inactive: crm.inactive,
+      repeat_rate_percent: crm.repeatRate === null ? null : Math.round(crm.repeatRate * 100),
+      by_segment: crm.bySegment,
+      with_app: crm.withApp,
+      opted_out: crm.optedOut,
+    },
+    segment_rules: {
+      new: `first visit in the last ${crm.rules.newDays} days`,
+      inactive: `no visit for ${crm.rules.inactiveDays} days, or never bought`,
+      vip: `spent ${rupees(crm.rules.vipSpent)} or more in ${crm.rules.vipWindowDays} days, or in the top ${Math.round(crm.rules.vipTopShare * 100)}% of spenders`,
+      regular: 'everyone else who bought',
+    },
+    quiet_regulars: crm.quietRegulars.map((q) => ({
+      name: q.name, mobile: q.phone, visits: q.visits, spent: rupees(q.spentCents), usually_every_days: q.usualDays, away_days: q.awayDays,
+    })),
+    campaigns: crm.campaigns.map((c) => ({
+      sent_on: lkDate(c.sentAt),
+      audience: c.audience,
+      automatic: c.kind === 'auto',
+      title: c.title,
+      message: c.body,
+      delivered: c.delivered,
+      result: c.result && {
+        reached: c.result.reached,
+        came_in_within_7_days: c.result.cameIn,
+        they_spent: rupees(c.result.spent),
+        not_reached_in_same_audience: c.result.compared,
+        of_those_came_in: c.result.comparedCameIn,
+        final: c.result.final,
+      },
+    })),
+    matching: found.length,
+    customers: shown.map((c) => customerOut(c, t)),
+    left_out_of_list: crm.leftOut,
+  };
+};
 
 const packsOut = (l: DigestLine) => ({ item_id: l.itemId, name: l.name, packs: l.packs, ...(l.unitPriceCents === undefined ? {} : { pack_price: rupees(l.unitPriceCents) }) });
 
@@ -683,6 +802,57 @@ const TOOLS = [{
   annotations: READ_ONLY,
   securitySchemes: SIGN_IN,
 }, {
+  name: 'get_customers',
+  title: 'Customers',
+  description: "The shop's customers (Customers / CRM): how many, segments (new, regular, VIP, inactive), repeat rate, regulars who have gone quiet, what each campaign brought in, and the customers themselves with name, mobile, visits, spend, last visit and favourite dishes. Filter by segment or search a name or part of a mobile. Never suggest messaging someone with opted_out true. The numbers say who and how much, not why: do not invent reasons.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      segment: { type: 'string', enum: [...SEGMENTS], description: 'Only this segment' },
+      search: { type: 'string', description: 'A name (any words of it) or at least 3 digits of a mobile' },
+      sort: { type: 'string', enum: [...SORTS], description: 'spent (default), recent (last visit), orders, away (longest since last visit)' },
+      limit: { type: 'integer', minimum: 1, maximum: MAX_CUSTOMERS_OUT, description: 'How many customers to list (default 100)' },
+    },
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      as_of: AS_OF,
+      summary: { type: 'object' },
+      segment_rules: { type: 'object' },
+      quiet_regulars: { type: 'array', items: { type: 'object' } },
+      campaigns: { type: 'array', items: { type: 'object' } },
+      matching: { type: 'integer', description: 'Customers matching the filter, before limit' },
+      customers: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: ['string', 'null'] },
+            mobile: { type: 'string' },
+            segment: { type: 'string' },
+            orders: { type: 'integer' },
+            spent: { type: 'string' },
+            first_visit: { type: ['string', 'null'] },
+            last_visit: { type: ['string', 'null'] },
+            days_since_last_visit: { type: ['integer', 'null'] },
+            favourites: { type: 'array', items: { type: 'object', properties: { item: { type: 'string' }, qty: { type: 'number' } }, required: ['item', 'qty'] } },
+            has_app: { type: 'boolean' },
+            opted_out: { type: 'boolean' },
+            added_from: { type: 'string' },
+            added_on: { type: 'string' },
+          },
+          required: ['name', 'mobile', 'segment', 'orders', 'spent', 'first_visit', 'last_visit', 'days_since_last_visit', 'favourites', 'has_app', 'opted_out', 'added_from', 'added_on'],
+        },
+      },
+      left_out_of_list: { type: 'integer', description: 'Least-spending customers not sent from the shop (the list is capped); they still count in summary' },
+    },
+    required: ['as_of', 'summary', 'segment_rules', 'quiet_regulars', 'campaigns', 'matching', 'customers', 'left_out_of_list'],
+  },
+  annotations: READ_ONLY,
+  securitySchemes: SIGN_IN,
+}, {
   name: 'get_supplier_orders',
   title: 'Supplier orders',
   description: "For each supplier: the draft waiting on the Order page, what the reorder rule suggests buying now, open orders, and the usual days to deliver. Call this before draft_supplier_order.",
@@ -770,12 +940,13 @@ const modernRefusal = (req: Request, id: unknown, method: string, params: Record
   return null;
 };
 
-const answerTool = async (tool: string, db: D1Like, link: { tenant_id: string; device_id: string }, t: number, args: Record<string, unknown> | undefined): Promise<string | Record<string, unknown>> => {
+const answerTool = async (tool: string, db: D1Like, keys: SealKeys | null, link: { tenant_id: string; device_id: string }, t: number, args: Record<string, unknown> | undefined): Promise<string | Record<string, unknown>> => {
   if (tool === 'get_today_sales') return todaySales(db, link.tenant_id, t);
   if (tool === 'get_sales') return salesBetween(db, link.tenant_id, t, args);
-  const found = await digestOf(db, link.tenant_id);
+  const found = await digestOf(db, link.tenant_id, keys);
   if (!found) return NO_DIGEST;
   switch (tool) {
+    case 'get_customers': return customersAnswer(found, t, args);
     case 'get_attention': return attentionAnswer(found, t);
     case 'get_stock': return stockAnswer(found, t, args);
     case 'get_menu_profit': return profitAnswer(found, t);
@@ -843,7 +1014,7 @@ const mcp = async (req: Request, url: URL, c: McpContext): Promise<Response> => 
         });
       }
       const args = params?.arguments as Record<string, unknown> | undefined;
-      const answer = await answerTool(tool, c.db, link, t, args);
+      const answer = await answerTool(tool, c.db, (await c.keys?.()) ?? null, link, t, args);
       if (typeof answer === 'string') return rpcResult(id, { content: [{ type: 'text', text: answer }], isError: true });
       return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer, isError: false });
     }
@@ -862,12 +1033,18 @@ const digestRoutes = async (req: Request, path: string, c: McpContext): Promise<
   }
   const text = await req.text();
   if (text.length > MAX_DIGEST_CHARS) return json(413, { error: 'too_large' });
-  let digest: { computedAt?: unknown } | undefined;
+  let digest: { computedAt?: unknown; customers?: unknown } | undefined;
   try { digest = (JSON.parse(text) as { digest?: { computedAt?: unknown } }).digest; } catch { /* answered below */ }
-  if (!digest || !Number.isSafeInteger(digest.computedAt)) return json(400, { error: 'not_a_digest' });
+  if (!digest || typeof digest !== 'object' || !Number.isSafeInteger(digest.computedAt)) return json(400, { error: 'not_a_digest' });
+  // Names and mobiles are never stored readable: sealed with PROFILE_KEY, or not kept at all.
+  const { customers, ...rest } = digest;
+  const keys = customers ? (await c.keys?.()) ?? null : null;
+  const stored = !customers ? rest
+    : keys ? { ...rest, customersSealed: await seal(keys, customers, customersAad(tenantId)) }
+    : { ...rest, customersNotKept: true };
   await c.db.prepare(`INSERT INTO owner_digests (tenant_id, computed_at, uploaded_at, body) VALUES (?, ?, ?, ?)
     ON CONFLICT (tenant_id) DO UPDATE SET computed_at = excluded.computed_at, uploaded_at = excluded.uploaded_at, body = excluded.body`)
-    .bind(tenantId, digest.computedAt as number, t, JSON.stringify(digest)).run();
+    .bind(tenantId, digest.computedAt as number, t, JSON.stringify(stored)).run();
   return json(200, { ok: true });
 };
 

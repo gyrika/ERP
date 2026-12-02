@@ -102,14 +102,21 @@ A ChatGPT plugin reads the shop through an MCP server at `/mcp` (`cloud/src/mcp.
 period up to 92 days, compared with the usual for that weekday or the period before. SCRUM-198 adds what needs
 attention, stock, what each dish earns and supplier orders, and one tool that writes: it fills in a supplier's
 **draft** order. A person still places it. It is on for staging and live (`MCP_ENABLED = "1"` in `cloud/wrangler.toml`).
-What it reads goes to OpenAI, so answers hold no customers, staff or order numbers.
+What it reads goes to OpenAI, so answers hold no staff, order numbers or free-text notes.
+
+**Customers (owner, 2026-12-02).** The owner chose to give his ChatGPT the whole customer list: `get_customers`
+answers with names, mobiles, segment, visits, spend, last visit, favourite dishes, app and opt-out, plus the
+summary, quiet regulars and campaign results. The shop PC adds it to the digest only while Customers (CRM) is on
+(`src/domain/customerDigest.ts`, up to 3000 customers, most spent first). The cloud seals it with `PROFILE_KEY`
+(`seal.ts`, bound to the shop) before storing; without that secret the list is dropped, never stored readable,
+and `get_customers` says it is not there. Only the owner's signed-in ChatGPT reads it.
 
 **Where the rest comes from.** This Worker is on the free plan and cannot fold the shop's whole history per
 question, so the shop server builds a digest (`src/domain/ownerDigest.ts`) in a below-normal-priority child process
 (`server/digestWorker.ts`) and uploads it (`PUT /api/v1/mcp/digest`, table `owner_digests`). It asks
 `GET /api/v1/mcp/wanted` first and does nothing, with no extra process, unless ChatGPT is connected. Connected: at
 most every 10 minutes when something is new, at least every half hour. The digest is an allowlist: no staff names,
-order numbers, free-text notes or phone numbers, and a new To do card goes out only once it is listed in `CARDS`.
+order numbers or free-text notes (customers are the exception above), and a new To do card goes out only once it is listed in `CARDS`.
 A draft goes through the inbox as `stock.draft_set`, signed "ChatGPT, for the owner".
 
 To add it: in ChatGPT, open Plugins (`chatgpt.com/plugins`), press +, choose **Add custom MCP server**,

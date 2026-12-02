@@ -104,3 +104,21 @@ test('a stuck worker is given up on, with an error the next pass can start over 
   await assert.rejects(worker.build(1), /worker/);
   worker.stop();
 });
+
+test('the customer list goes into the build when the CRM gives one, and is asked for only when building', async () => {
+  const builds: unknown[] = [];
+  let asked = 0;
+  const list = { customers: [], withApp: [], results: {} };
+  const running = startOwnerDigest({
+    url: 'https://cloud.test', token: 'tok', tenantId: 's', now: () => 1_000_000, every: 3_600_000,
+    builder: () => ({ add: async () => {}, build: async (now, crm) => { builds.push(crm); return JSON.stringify({ computedAt: now }); }, stop: () => {} }),
+    crm: async () => { asked++; return list; },
+    store: { pull: async (_t, after) => stored(2).filter((r) => r.seq > after) },
+    fetch: (async (url: string) => new Response(String(url).endsWith('/wanted') ? JSON.stringify({ wanted: true }) : '{}')) as typeof fetch,
+  });
+  assert.equal(await running.poll(), true);
+  assert.equal(await running.poll(), false, 'too soon: no build, no list read');
+  running.stop();
+  assert.deepEqual(builds, [list]);
+  assert.equal(asked, 1);
+});
