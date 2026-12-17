@@ -102,3 +102,4 @@ Accounts/roles UI, reports, inventory screens, i18n switcher (labels already car
 - Payments: no card machine; customers pay cash or bank transfer. "Bank transfer" tender added; Card and QR buttons stay and get real integrations later.
 - Decision: printing and the drawer kick go through a local helper program (SCRUM-71) that sends raw ESC/POS to the Windows printer queue. WebUSB was rejected: it needs the printer's Windows driver replaced, which breaks normal printing.
 - Flow: customers eat first, pay after (confirms Send to kitchen → Charge).
+g
