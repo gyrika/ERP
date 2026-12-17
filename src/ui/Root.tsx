@@ -34,7 +34,10 @@ const VisualFlowView = lazy(() => import('./visualFlow/VisualFlowView.tsx'));
 /** The developers' module codes (#unlock): opened once in a shop's life. */
 const UnlockView = lazy(() => import('./UnlockView.tsx'));
 /** Customers (CRM): a module, on only where the developers turned it on. */
+
 const CustomersView = lazy(() => import('./customers/CustomersView.tsx'));
+/** HR Employees: development preview, loaded only when opened. */
+const EmployeesView = lazy(() => import('./hr/EmployeesView.tsx'));
 /** The floor (SCRUM-168): loaded when it is opened, so the Register does not grow. */
 const FloorView = lazy(() => import('./floor/FloorView.tsx'));
 /** Computer vision (SCRUM-174): the owner's page, on the counter and the owner's phone. */
@@ -216,6 +219,14 @@ export function Root() {
   if (kitchenOnly) return <Kitchen onSwitch={staff ? lock : undefined} />;
   if (inKitchen) return <Kitchen onBack={fromRegister || needsLogin ? () => show(false) : undefined} />;
   if (needsLogin && !staff) return <LockScreen />;
+  // HR preview: development only, for managers and owners.
+if (import.meta.env.DEV && hash === '#hr' && seesOwner) {
+  return (
+    <Suspense fallback={<div className="setup" aria-busy="true" />}>
+      <EmployeesView onRegister={() => go('')} />
+    </Suspense>
+  );
+}
   // Managers and owners only (SCRUM-41, mayManageStock); anyone else typing the address gets the
   // Register. The server refuses a cashier's stock events anyway.
   if (hash === OWNER && seesOwner) return <OwnerView onBack={() => go('')} />;
